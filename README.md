@@ -1,10 +1,13 @@
 # CZ-N706B Arduino Library
 
-Shared AT-command, power-control and communication support for the CodeZoo
-CZ-N706B modem, with **21 examples for each of three boards**.
+Version **0.0.1** · CodeZoo
 
-- [Developer Guide and AT command reference](https://www.codezoo.co.kr/n706b.html)
-- [Arduino practice guide](https://www.codezoo.co.kr/n706b.html#arduino)
+Shared AT-command, power-control and communication support for the CodeZoo
+CZ-N706B modem, with **21 common examples for UNO R4, ESP32 and ESP32-S3**,
+plus **FOTAUpdate for ESP32 and ESP32-S3**.
+
+- [Developer Guide and AT command reference](https://www.codezoo.co.kr/n706b/?lang=en)
+- [Arduino practice guide](https://www.codezoo.co.kr/n706b/arduino/?lang=en)
 - [Library metadata](library.properties)
 
 ## Supported boards and wiring
@@ -75,8 +78,8 @@ CZ-N706B-Arduino/
 ├── src/                  Shared .h/.cpp modules
 ├── examples/
 │   ├── UNO_R4/           21 board-specific sketches
-│   ├── ESP32/            Same example names
-│   └── ESP32S3/          Same example names
+│   ├── ESP32/            Common examples + FOTAUpdate
+│   └── ESP32S3/          Common examples + FOTAUpdate + FTP_FirmwareCheck
 └── tools/
     ├── requirements.txt
     ├── file_transfer.py
@@ -87,7 +90,8 @@ CZ-N706B-Arduino/
 ## Examples
 
 Each entry is available as `examples/<Board>/<Name>/<Name>.ino`.
-The numbers match the online practice guide.
+The numbers match the online practice guide. Examples 01–21 support all three
+boards; example 22, FOTAUpdate, supports ESP32 and ESP32-S3 only.
 
 | No. | Example | Purpose |
 | --- | --- | --- |
@@ -112,11 +116,96 @@ The numbers match the online practice guide.
 | 19 | MQTTClient | Connect, subscribe, publish and receive a PC-published message using plain MQTT. |
 | 20 | AWS_IoT | Use MQTT mutual TLS with an AWS endpoint and installed CA/client certificate/private key. |
 | 21 | TimeSync | Request a modem time update, read the clock and confirm IP release. |
+| 22 | FOTAUpdate | Update the ESP32 or ESP32-S3 application through modem FTP, with streaming OTA writes, MD5 validation and GPIO shutdown before restart. Not for UNO R4. |
 
 Normal operation of examples 01–21 has been confirmed by user testing on
 UNO R4, ESP32 and ESP32-S3. This does not imply exhaustive fault or endurance
 testing. Detailed execution logs in the online guide remain the original
 UNO R4 records unless explicitly labeled otherwise.
+
+## FOTAUpdate - ESP32 and ESP32-S3
+
+FOTAUpdate updates the **MCU application**, not the CZ-N706B modem firmware.
+Hardware update operation has been confirmed on ESP32 and ESP32-S3. UNO R4 is
+not supported by this example. See the board-specific instructions:
+
+- [ESP32 FOTAUpdate](examples/ESP32/FOTAUpdate/README.md)
+- [ESP32-S3 FOTAUpdate](examples/ESP32S3/FOTAUpdate/README.md)
+- [Online FOTAUpdate guide](https://www.codezoo.co.kr/n706b/arduino-fotaupdate/)
+
+### Prepare the board and server
+
+1. Choose an OTA-capable partition scheme with two app slots and otadata. The
+   inactive app slot must fit the complete new image. Match the actual flash
+   size and target board; a No OTA scheme cannot be used.
+2. Upload the selected board's FOTAUpdate sketch over USB first. Keep
+   `FtpDownloadParser.h` in the same sketch folder. PSRAM is not required;
+   select **PSRAM: Disabled**. On ESP32-S3, also select **USB CDC On Boot: Disabled**.
+3. Set APN and replace `YOUR_FTP_HOST`, `YOUR_FTP_USER` and `YOUR_FTP_PASSWORD`
+   with local settings. `FTP_PORT` defaults to 21. Do not publish real credentials.
+4. Build a new **application .bin for the target MCU**, name it `fw.bin`, and
+   upload it together with the matching size and MD5 text files below. Do not use
+   a merged image, bootloader, partition table or binary built for the other MCU.
+
+| Target | Firmware | Decimal byte count | MD5 text |
+| --- | --- | --- | --- |
+| ESP32 | `/esp32/fw.bin` | `/esp32/fw.bin.size` | `/esp32/fw.bin.md5` |
+| ESP32-S3 | `/esp32s3/fw.bin` | `/esp32s3/fw.bin.size` | `/esp32s3/fw.bin.md5` |
+
+The `.size` file contains only the binary's decimal byte count; `.md5` contains
+32 hexadecimal MD5 digits for the same file. Optional CR/LF is accepted. Use no
+BOM, filename, spaces or comments. Replace all three files together for each build.
+FTPSIZE is not used.
+
+### Transfer, verification and restart
+
+The example prepares the network, disables echo with ATE0, clears the previous
+FTP session and logs in. It reads size and MD5 metadata, then pre-erases the
+inactive image area with `esp_ota_begin` before requesting the entire firmware
+with one `AT+FTPGET=<path>,2,1` command. There are no offset/length requests.
+
+Received data is processed through a **1024-byte buffer** and written sequentially
+with `esp_ota_write`, while MD5 is accumulated. The UART RX buffer is 65536 bytes;
+the complete image is never retained in RAM or PSRAM. Nonblocking progress uses
+the compact format `[FOTA] 100%`, at most once per second when reception permits.
+100% reports written bytes, not completed image validation or a successful boot.
+
+After length and MD5 match, the example logs out, releases and verifies IP, and
+restores echo with ATE1. The GPIO power-off routine verifies AT, pulses ON_OFF HIGH
+for 3100 ms then LOW, and checks AT silence. Only then does `esp_ota_end` validate
+the image and `esp_ota_set_boot_partition` select it, followed by MCU restart.
+No `AT+CFUN=1,1` is sent. The downloaded application's own initialization must
+power on and prepare the modem if it uses it.
+
+### Retry limits and failure handling
+
+All limits include the initial attempt:
+
+- FTPLOGIN: **5 attempts per session**, with 2000 ms between complete rejections.
+  Pre-login FTPLOGOUT accepts a complete final OK or ERROR.
+- `.size` and `.md5`: **5 attempts each per session**, with 2000 ms between
+  retryable complete errors or completed downloads with invalid contents.
+- Data-link disconnect recovery: **3 total FTP sessions**. During any file
+  download, a complete `+FTP: Server Data Link Disconnect` notification followed
+  by RX idle timeout without transfer completion can trigger recovery, provided
+  no partial frame or control line remains and the parser has not rejected the
+  stream. Abort any partial OTA write and restart from FTPLOGOUT/FTPLOGIN,
+  metadata, pre-erase and the entire firmware download.
+
+A normally completed transfer followed by the disconnect notification is not
+retried. Partial/malformed responses or missing responses without that notification
+remain blocked. Login and metadata limits apply within each recovery session.
+Verification, cleanup or GPIO-shutdown failure prevents boot selection and restart.
+
+`[OTA PASS]` confirms validation and boot selection. Confirm the new application's
+version/startup message and functions after restart. Automatic rollback and
+production version/trigger control are not configured by this example.
+
+Keep power stable. Physical modem OFF is not measured without PWRMON; AT silence
+is the shutdown criterion and LDO_EN remains HIGH. Pre-erasing reduces reception
+stalls, but UART integrity still depends on the actual board and workload.
+Plain FTP and MD5 do not authenticate the publisher; production firmware delivery
+requires authentication and signature verification.
 
 ## Settings to review before uploading
 
